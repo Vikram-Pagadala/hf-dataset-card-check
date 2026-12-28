@@ -1,4 +1,5 @@
 import csv
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -148,6 +149,72 @@ configs:
                              capture_output=True, text=True, check=False)
         self.assertEqual(run.returncode, 1)
         self.assertIn("No leading YAML", run.stdout)
+
+    def test_json_report_aggregates_and_determinism(self):
+        card = cardcheck.inspect_card(ROOT / "examples/DATASET_CARD.md")
+        profiles = {
+            "train": cardcheck.profile_file(ROOT / "examples/train.csv"),
+            "test": cardcheck.profile_file(ROOT / "examples/test.jsonl"),
+        }
+        report, warn = cardcheck.render_json(card, profiles)
+        self.assertFalse(warn)
+        data = json.loads(report)
+        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(data["metadata"], {
+            "license_present": True, "declared_split_count": 2,
+        })
+        self.assertEqual(data["warnings"], [])
+        self.assertEqual([p["split"] for p in data["profiles"]], ["test", "train"])
+        train = data["profiles"][1]
+        self.assertEqual((train["rows"], train["columns"], train["missing_cells"]), (3, 3, 1))
+        self.assertEqual(next(c["missing"] for c in train["column_profiles"]
+                              if c["column"] == "reading"), 1)
+        self.assertEqual(report, cardcheck.render_json(card, dict(reversed(list(profiles.items()))))[0])
+
+    def test_json_cli_redaction_warning_and_privacy(self):
+        card = self.write("card.md", "no metadata")
+        data = self.write("data.jsonl", '{"secret-column":"PRIVATE_VALUE"}\n{}\n')
+        args = [sys.executable, str(ROOT / "cardcheck.py"), "--card", str(card),
+                "--split", f"train={data}", "--format", "json", "--redact-columns"]
+        loose = subprocess.run(args, capture_output=True, text=True, check=False)
+        strict = subprocess.run(args + ["--strict"], capture_output=True, text=True, check=False)
+        self.assertEqual(loose.returncode, 0, loose.stderr)
+        self.assertEqual(strict.returncode, 1, strict.stderr)
+        self.assertEqual(loose.stdout, strict.stdout)
+        result = json.loads(strict.stdout)
+        self.assertIn("No leading YAML front matter found.", result["warnings"])
+        self.assertEqual(result["profiles"][0]["column_profiles"],
+                         [{"column": "Column 1", "missing": 1}])
+        for private in ("secret-column", "PRIVATE_VALUE", str(data), str(card)):
+            self.assertNotIn(private, strict.stdout + strict.stderr)
+
+    def test_json_warning_parity_and_sparse_columns(self):
+        a = cardcheck.profile_file(self.write("a.jsonl", '{"a":null,"b":false}\n{"b":0}\n'))
+        b = cardcheck.profile_file(self.write("b.csv", "c\n"))
+        card = cardcheck.Card(True, {"train", "missing"})
+        profiles = {"extra": b, "train": a}
+        markdown, md_warn = cardcheck.render(card, profiles)
+        report, json_warn = cardcheck.render_json(card, profiles)
+        data = json.loads(report)
+        self.assertTrue(md_warn)
+        self.assertEqual(md_warn, json_warn)
+        self.assertEqual(data["warnings"], cardcheck.report_warnings(card, profiles))
+        for warning in data["warnings"]:
+            self.assertIn("- " + warning, markdown)
+        self.assertEqual(data["profiles"][1]["column_profiles"],
+                         [{"column": "a", "missing": 2},
+                          {"column": "b", "missing": 0}])
+        self.assertEqual(data["profiles"][0]["rows"], 0)
+
+    def test_json_cli_clean_success(self):
+        run = subprocess.run([sys.executable, str(ROOT / "cardcheck.py"),
+                              "--card", str(ROOT / "examples/DATASET_CARD.md"),
+                              "--split", f"train={ROOT / 'examples/train.csv'}",
+                              "--split", f"test={ROOT / 'examples/test.jsonl'}",
+                              "--format", "json", "--strict"],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["warnings"], [])
 
     def test_cli_invalid_input_no_raw_error(self):
         bad = self.write("bad.jsonl", '{"private":"do not leak",oops}\n')
