@@ -1,0 +1,4 @@
+sensor_id,reading,healthy
+SYN-01,0,true
+SYN-02,,false
+SYN-03,12.8,true
