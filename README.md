@@ -33,9 +33,25 @@ python cardcheck.py --card README.md --split train=my_train.csv --split validati
 - Add `--limit N` to profile the first N data records of each file (not a random sample). A longer file generates a row-cap warning.
 - Add `--redact-columns` to replace column labels with numbers in the report.
 - Add `--strict` when review warnings should cause a CI failure.
+- Add `--format json` to generate a machine-readable report instead of Markdown.
 - By default a report goes to stdout and input errors to stderr; only the shell redirection writes a report file.
 
 Exit statuses: **0** report produced, **1** report produced with warnings under `--strict`, **2** malformed arguments or input.
+
+## JSON report
+
+Use `--format json` with any of the same inputs and flags. The default is unchanged.
+The JSON object has `schema_version: 1`, a `metadata` object with `license_present`
+and `declared_split_count`, a `profiles` array sorted by split name, and a
+`warnings` array (empty when there are none).
+
+Each profile contains `split`, `rows`, `columns` (the number of observed columns),
+`missing_cells` (the total) and `column_profiles`, a sorted array of
+`{"column": "name", "missing": 0}` objects. With `--redact-columns`, names are
+replaced with the same numbered labels as in Markdown. The report never includes
+input filenames, paths or row values as separate data. Unredacted column and
+split names can still be sensitive. Warning exit status and input-error behavior
+are identical to Markdown.
 
 ## What it checks
 
