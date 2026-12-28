@@ -29,13 +29,35 @@ For your own local files:
 python cardcheck.py --card README.md --split train=my_train.csv --split validation=my_validation.jsonl --limit 1000 --redact-columns > audit.md
 ```
 
-- Supply the real card path and one explicit local file per uniquely named split.
-- Add `--limit N` to profile the first N data records of each file (not a random sample). A longer file generates a row-cap warning.
+- By default, supply one explicit local file per uniquely named split. Use `--shards` for multiple files per split.
+- Add `--limit N` to profile the first N data records of each split (not a random sample). A longer split generates a row-cap warning.
 - Add `--redact-columns` to replace column labels with numbers in the report.
 - Add `--strict` when review warnings should cause a CI failure.
 - By default a report goes to stdout and input errors to stderr; only the shell redirection writes a report file.
 
 Exit statuses: **0** report produced, **1** report produced with warnings under `--strict`, **2** malformed arguments or input.
+
+## Local shards of the same split
+
+If a split is stored across several files, add `--shards` and repeat its name.
+For example, these CSV and JSONL inputs form one logical `train` split:
+
+```sh
+python cardcheck.py --card README.md --shards --split train=first.csv --split train=second.jsonl --limit 1000
+```
+
+Files are read in argument order within each split. Rows are added together;
+columns observed in only one shard count as absent in the other rows. A
+header-only CSV can contribute columns, and an empty JSONL contributes no
+rows. A split warns about empty data only when all its shards are empty.
+
+`--limit` applies once **per split**, not per shard. A warning means at
+least one more nonblank record exists. A later shard's header is not added
+after the limit is reached. Only explicit local filenames are accepted:
+no card-declared paths or glob expansion by the tool. Supplying the same file
+twice within a split (including path aliases) is an error, even after the
+row limit; separate split names stay independent. Without `--shards`,
+repeated names are still rejected.
 
 ## What it checks
 

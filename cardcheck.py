@@ -15,6 +15,7 @@ TOP_KEY = re.compile(r"^([A-Za-z_][\w-]*):\s*(.*)$")
 NULL_LIKE = {"", "null", "~", "''", '""'}
 MAX_CARD_CHARS = 1_000_000
 MAX_COLUMNS = 10_000
+ROW_CAP_WARNING = "Row cap reached; counts cover a prefix only."
 
 
 class AuditError(Exception):
@@ -187,7 +188,7 @@ def csv_profile(path: Path, limit: int | None) -> Profile:
             if not row:
                 continue
             if limit is not None and profile.rows >= limit:
-                profile.warnings.append("Row cap reached; counts cover a prefix only.")
+                profile.warnings.append(ROW_CAP_WARNING)
                 break
             if len(row) != len(header):
                 raise AuditError(f"CSV row has the wrong field count near physical line {reader.line_num}.")
@@ -215,7 +216,7 @@ def jsonl_profile(path: Path, limit: int | None) -> Profile:
             if not line.strip():
                 continue
             if limit is not None and profile.rows >= limit:
-                profile.warnings.append("Row cap reached; counts cover a prefix only.")
+                profile.warnings.append(ROW_CAP_WARNING)
                 break
             try:
                 row = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant)
@@ -227,17 +228,44 @@ def jsonl_profile(path: Path, limit: int | None) -> Profile:
     return profile
 
 
-def profile_file(path: Path, limit: int | None = None) -> Profile:
-    suffix = path.suffix.lower()
-    if suffix == ".csv":
-        result = csv_profile(path, limit)
-    elif suffix in {".jsonl", ".ndjson"}:
-        result = jsonl_profile(path, limit)
-    else:
-        raise AuditError("Use a .csv, .jsonl or .ndjson input file.")
+def profile_files(paths: list[Path], limit: int | None = None) -> Profile:
+    """Profile the ordered shards of one split, using a single row allowance."""
+    readers = {".csv": csv_profile, ".jsonl": jsonl_profile, ".ndjson": jsonl_profile}
+    sources = []
+    seen = set()
+    for path in paths:
+        reader = readers.get(path.suffix.lower())
+        if reader is None:
+            raise AuditError("Use a .csv, .jsonl or .ndjson input file.")
+        if not path.is_file():
+            raise AuditError("An explicit input is not a regular file.")
+        stat = path.stat()
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in seen:
+            raise AuditError("The same file was supplied twice for one split.")
+        seen.add(identity)
+        sources.append((path, reader))
+
+    result = Profile()
+    for path, reader in sources:
+        remaining = None if limit is None else limit - result.rows
+        shard = reader(path, remaining)
+        # With no allowance left, only probe for an extra record. Columns
+        # from beyond the reported prefix must not change its missing counts.
+        if remaining != 0:
+            result.add_columns(shard.columns)
+            result.rows += shard.rows
+            result.present_nonmissing.update(shard.present_nonmissing)
+        result.warnings.extend(shard.warnings)
+        if ROW_CAP_WARNING in shard.warnings:
+            break
     if result.rows == 0:
         result.warnings.append("No data rows were found.")
     return result
+
+
+def profile_file(path: Path, limit: int | None = None) -> Profile:
+    return profile_files([path], limit)
 
 
 def markdown_text(value: str) -> str:
@@ -319,18 +347,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--card", type=Path, required=True, help="Explicit local dataset README.md file")
     parser.add_argument("--split", type=split_argument, action="append", required=True,
-                        help="SPLIT=LOCAL_CSV_OR_JSONL (repeat for different splits)")
+                        help="SPLIT=LOCAL_CSV_OR_JSONL (repeat for different splits, or for shards with --shards)")
+    parser.add_argument("--shards", action="store_true",
+                        help="treat repeated names as ordered local shards of the same split")
     parser.add_argument("--limit", type=positive, help="Maximum records scanned per split; warns if a longer file remains")
     parser.add_argument("--redact-columns", action="store_true", help="Replace column names with numbers")
     parser.add_argument("--strict", action="store_true", help="Exit 1 on audit warnings")
     args = parser.parse_args(argv)
     try:
         card = inspect_card(args.card)
-        profiles = {}
+        splits = {}
         for name, path in args.split:
-            if name in profiles:
+            if name in splits and not args.shards:
                 raise AuditError("Each supplied split name must be unique.")
-            profiles[name] = profile_file(path, args.limit)
+            splits.setdefault(name, []).append(path)
+        profiles = {name: profile_files(paths, args.limit) for name, paths in splits.items()}
         report, warnings = render(card, profiles, args.redact_columns)
         print(report, end="")
         return 1 if args.strict and warnings else 0
