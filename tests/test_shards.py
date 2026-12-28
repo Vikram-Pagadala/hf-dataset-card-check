@@ -1,4 +1,5 @@
 """Exercise shard profiling using only local, synthetic CLI inputs."""
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -37,6 +38,48 @@ class ShardTests(unittest.TestCase):
         for column, count in (("id", 1), ("left", 2), ("right", 3)):
             self.assertIn(f"| {column} | {count} / 4 |", run.stdout)
         self.assertNotIn("No data rows", run.stdout)
+
+    def test_sharded_json_groups_before_rendering_and_keeps_warning_status(self):
+        self.card.write_text(self.card.read_text(encoding="utf-8").replace(
+            "\n---\n", "\n  - split: test\n    path: unused-test.csv\n---\n"), encoding="utf-8")
+        first = self.write("first.csv", "zz_synthetic,aa_synthetic\nSIMULATED_ROW,101\n")
+        second = self.write("second.jsonl", '{"mm_synthetic":false,"aa_synthetic":null}\n'
+                            '{"zz_synthetic":0}\n{"only_after_limit":true}\n')
+        other = self.write("other.csv", "aa_synthetic,zz_synthetic,mm_synthetic\n1,2,3\n")
+
+        def run(split_args, *flags, cap=3):
+            cmd = [sys.executable, str(ROOT / "cardcheck.py"), "--card", str(self.card),
+                   "--shards", "--format", "json", "--limit", str(cap), *flags]
+            for name, file in split_args:
+                cmd.extend(("--split", f"{name}={file}"))
+            return subprocess.run(cmd, text=True, capture_output=True, check=False)
+
+        groups = [("train", first), ("test", other), ("train", second)]
+        normal = run(groups)
+        self.assertEqual((normal.returncode, normal.stderr), (0, ""))
+        data = json.loads(normal.stdout)
+        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual([r["split"] for r in data["profiles"]], ["test", "train"])
+        self.assertEqual(data["profiles"][1], {
+            "split": "train", "rows": 3, "columns": 3, "missing_cells": 5,
+            "column_profiles": [
+                {"column": "aa_synthetic", "missing": 2},
+                {"column": "mm_synthetic", "missing": 2},
+                {"column": "zz_synthetic", "missing": 1},
+            ],
+        })
+        self.assertEqual(data["warnings"], ["train: Row cap reached; counts cover a prefix only."])
+
+        redacted = run(groups, "--redact-columns")
+        strict = run([groups[1], groups[0], groups[2]], "--strict", "--redact-columns")
+        self.assertEqual((redacted.returncode, strict.returncode, strict.stderr), (0, 1, ""))
+        self.assertEqual(redacted.stdout, strict.stdout)
+        columns = json.loads(strict.stdout)["profiles"][1]["column_profiles"]
+        self.assertEqual(columns, [{"column": f"Column {i}", "missing": n}
+                                   for i, n in enumerate((2, 2, 1), 1)])
+        for hidden in ("aa_synthetic", "mm_synthetic", "zz_synthetic", "SIMULATED_ROW",
+                       "only_after_limit", str(self.root), first.name, second.name):
+            self.assertNotIn(hidden, strict.stdout + strict.stderr)
 
     def test_limit_is_a_prefix_across_shards_not_per_file(self):
         one = self.write("one.csv", "a\n1\n")

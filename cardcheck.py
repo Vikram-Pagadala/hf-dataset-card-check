@@ -282,6 +282,22 @@ def markdown_text(value: str) -> str:
     return "".join(output) or "(empty)"
 
 
+def report_warnings(card: Card, profiles: dict[str, Profile]):
+    warnings = list(card.warnings)
+    supplied = set(profiles)
+    if card.declared_splits:
+        if supplied - card.declared_splits:
+            warnings.append(f"{len(supplied - card.declared_splits)} supplied split name(s) not found in recognized declarations.")
+        if card.declared_splits - supplied:
+            warnings.append(f"{len(card.declared_splits - supplied)} recognized declared split name(s) not supplied for audit.")
+    union = set().union(*(p.columns for p in profiles.values()))
+    if len(profiles) > 1 and any(p.columns != union for p in profiles.values()):
+        warnings.append("Observed column sets differ across supplied splits.")
+    for split, p in profiles.items():
+        warnings.extend(f"{markdown_text(split)}: {w}" for w in p.warnings)
+    return warnings
+
+
 def render(card: Card, profiles: dict[str, Profile], redact_columns=False):
     lines = [
         "# Local dataset-card check", "",
@@ -295,20 +311,10 @@ def render(card: Card, profiles: dict[str, Profile], redact_columns=False):
         "| Split | Rows scanned | Columns | Missing cells |",
         "| --- | ---: | ---: | ---: |",
     ]
-    warnings = list(card.warnings)
-    supplied = set(profiles)
-    if card.declared_splits:
-        if supplied - card.declared_splits:
-            warnings.append(f"{len(supplied - card.declared_splits)} supplied split name(s) not found in recognized declarations.")
-        if card.declared_splits - supplied:
-            warnings.append(f"{len(card.declared_splits - supplied)} recognized declared split name(s) not supplied for audit.")
-    union = set().union(*(p.columns for p in profiles.values()))
-    if len(profiles) > 1 and any(p.columns != union for p in profiles.values()):
-        warnings.append("Observed column sets differ across supplied splits.")
+    warnings = report_warnings(card, profiles)
     for split, p in profiles.items():
         total_missing = sum(p.missing(col) for col in p.columns)
         lines.append(f"| {markdown_text(split)} | {p.rows} | {len(p.columns)} | {total_missing} |")
-        warnings.extend(f"{markdown_text(split)}: {w}" for w in p.warnings)
     for split, p in profiles.items():
         lines.extend(["", f"### {markdown_text(split)}", "",
                       "| Column | Missing / absent |", "| --- | ---: |"])
@@ -324,6 +330,35 @@ def render(card: Card, profiles: dict[str, Profile], redact_columns=False):
         lines.append("- No warnings from the supported checks.")
     lines.extend(["", "Counts describe the explicitly supplied files only. Blank/whitespace strings, JSON null and absent JSON keys count as missing; zero and false do not. Blank physical lines are skipped. Review data rights and identifiable content separately.", ""])
     return "\n".join(lines), bool(warnings)
+
+
+def render_json(card: Card, profiles: dict[str, Profile], redact_columns=False):
+    """Render the same aggregates as Markdown without including file paths or values."""
+    ordered = dict(sorted(profiles.items()))
+    warnings = report_warnings(card, ordered)
+    result = {
+        "schema_version": 1,
+        "metadata": {
+            "license_present": card.license_present,
+            "declared_split_count": len(card.declared_splits),
+        },
+        "profiles": [],
+        "warnings": warnings,
+    }
+    for split, profile in ordered.items():
+        columns = [
+            {"column": f"Column {i}" if redact_columns else name,
+             "missing": profile.missing(name)}
+            for i, name in enumerate(sorted(profile.columns), 1)
+        ]
+        result["profiles"].append({
+            "split": split,
+            "rows": profile.rows,
+            "columns": len(columns),
+            "missing_cells": sum(column["missing"] for column in columns),
+            "column_profiles": columns,
+        })
+    return json.dumps(result, indent=2) + "\n", bool(warnings)
 
 
 def split_argument(value: str):
@@ -352,6 +387,8 @@ def main(argv=None):
                         help="treat repeated names as ordered local shards of the same split")
     parser.add_argument("--limit", type=positive, help="Maximum records scanned per split; warns if a longer file remains")
     parser.add_argument("--redact-columns", action="store_true", help="Replace column names with numbers")
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown",
+                        help="Report format (default: markdown)")
     parser.add_argument("--strict", action="store_true", help="Exit 1 on audit warnings")
     args = parser.parse_args(argv)
     try:
@@ -362,7 +399,8 @@ def main(argv=None):
                 raise AuditError("Each supplied split name must be unique.")
             splits.setdefault(name, []).append(path)
         profiles = {name: profile_files(paths, args.limit) for name, paths in splits.items()}
-        report, warnings = render(card, profiles, args.redact_columns)
+        renderer = render_json if args.format == "json" else render
+        report, warnings = renderer(card, profiles, args.redact_columns)
         print(report, end="")
         return 1 if args.strict and warnings else 0
     except AuditError as error:
